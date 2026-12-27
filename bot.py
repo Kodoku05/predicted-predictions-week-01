@@ -196,22 +196,22 @@ class Bot:
                 if p.get("asset_class") == "prediction"
                 and float(p.get("qty") or 0) > 0]
 
-    def listed_symbols(self):
-        """Open, tradable, not close-only prediction symbols."""
-        symbols, cursor = set(), ""
-        while True:
-            url = (API + "/v1/instruments?asset_class=prediction"
-                   "&resolution_status=open&limit=500")
-            if cursor:
-                url += "&cursor=" + urllib.request.quote(cursor)
-            page = http_json(url, self.key)
-            for inst in page.get("items") or []:
-                if (inst.get("tradable") and not inst.get("close_only")
-                        and str(inst.get("symbol", "")).endswith(".POLYMARKET")):
-                    symbols.add(inst["symbol"])
-            cursor = page.get("next_cursor") if page.get("has_more") else ""
-            if not cursor:
-                return symbols
+    def verify_instrument(self, symbol):
+        """True when predicted.gg lists this contract open and
+        tradable. Checked per candidate: the bulk instruments list
+        response repeatedly arrives truncated from this venue."""
+        if self.args.dry_run:
+            return True
+        try:
+            inst = http_json(API + "/v1/instruments/"
+                             + urllib.request.quote(symbol), self.key)
+        except Exception as exc:
+            log(f"verify {symbol} failed: {exc}")
+            return False
+        return bool(inst.get("tradable")
+                    and not inst.get("close_only")
+                    and inst.get("asset_class") == "prediction"
+                    and inst.get("resolution_status") in (None, "open"))
 
     def order(self, symbol, side, notional=None, qty=None):
         self.state["seq"] += 1
@@ -239,12 +239,13 @@ class Bot:
         return order
 
     # -- Polymarket public data ---------------------------------------
-    def market_index(self, wanted):
-        """Map wanted predicted.gg symbols to Polymarket token/volume/end
-        by scanning gamma markets, most traded first."""
+    def market_index(self, wanted=None):
+        """Map predicted.gg symbols to Polymarket price/spread/volume/
+        end by scanning gamma markets, most traded first. With no
+        wanted set, every scanned contract is indexed."""
         found = {}
         for offset in range(0, 1200, 100):
-            if len(found) >= len(wanted):
+            if wanted is not None and len(found) >= len(wanted):
                 break
             url = (f"{GAMMA}/markets?active=true&closed=false"
                    f"&order=volume24hr&ascending=false&limit=100"
@@ -263,7 +264,8 @@ class Bot:
                 for i, (side, token) in enumerate(
                         zip(("YES", "NO"), tokens)):
                     symbol = contract_symbol(m["slug"], side, token)
-                    if symbol in wanted and symbol not in found:
+                    if (wanted is None or symbol in wanted) \
+                            and symbol not in found:
                         price = None
                         if i < len(prices):
                             try:
@@ -305,10 +307,10 @@ class Bot:
         held = {p["symbol"]: p for p in self.positions()}
         race_hours_left = (RACE_END - now).total_seconds() / 3600.0
 
-        # Prices for held positions first: exits before entries.
-        index = {}
+        # One gamma scan serves held prices and fresh candidates.
+        index = self.market_index()
+        # Exits before entries.
         if held:
-            index = self.market_index(set(held))
             for symbol, pos in list(held.items()):
                 info = index.get(symbol)
                 price = info.get("price") if info else None
@@ -352,16 +354,15 @@ class Bot:
         price_min = WIDE_MIN if wide else PRICE_MIN
         price_max = WIDE_MAX if wide else PRICE_MAX
         max_spread = WIDE_SPREAD if wide else MAX_SPREAD
-        listed = self.listed_symbols() if not self.args.dry_run else set()
         cooling = {s for s, until in self.state["cooldown"].items()
                    if until > now.timestamp()}
-        wanted = listed - set(held) - cooling
-        index = self.market_index(wanted)
         # Pre-filter on volume/end; gamma already carries each side's
         # price and the market spread, so no order-book calls are made
         # (the CLOB books endpoint times out on bulk token lists).
         prefiltered = {}
         for symbol, info in index.items():
+            if symbol in held or symbol in cooling:
+                continue
             if info["volume"] < MIN_VOLUME_24H or not info["ends_at"]:
                 continue
             hours = (info["ends_at"] - now).total_seconds() / 3600.0
@@ -408,6 +409,10 @@ class Bot:
             if slots <= 0 or exposure >= EXPOSURE_CAP:
                 break
             if cand["market"] in held_markets:
+                continue
+            if not self.verify_instrument(cand["symbol"]):
+                log(f"skip {cand['symbol']}: not open/tradable on "
+                    f"predicted.gg")
                 continue
             notional = min(equity * POSITION_FRAC,
                            equity * (EXPOSURE_CAP - exposure),
